@@ -52,16 +52,47 @@ if not logger.handlers:
     logger.setLevel('INFO')
 
 # ---------- Configuration Constants ----------
-RELAY_BUFFER_SIZE = 128 * 1024      # 128 KB per read for tunnel relay
-HTTP_REQUEST_TIMEOUT = 120          # seconds for outbound HTTP requests
+RELAY_BUFFER_SIZE = 64 * 1024       # 64 KB per read for tunnel relay
+HTTP_REQUEST_TIMEOUT = 60            # seconds for outbound HTTP requests
 HTTP_CONNECT_TIMEOUT = 30           # seconds for outbound TCP connect
 TUNNEL_CONNECT_TIMEOUT = 30         # seconds for CONNECT tunnel TCP connect
 TUNNEL_HANDSHAKE_TIMEOUT = 15       # seconds for upstream proxy CONNECT handshake
-MAX_HTTP_CLIENTS = 64               # max concurrent outbound HTTP requests
+TUNNEL_IDLE_TIMEOUT = 300           # seconds without traffic in one direction
+TUNNEL_WRITE_TIMEOUT = 30           # seconds waiting for a tunnel write
+TUNNEL_SLOT_TIMEOUT = 1             # seconds waiting for an available tunnel slot
+HTTP_HEADER_TIMEOUT = 30            # seconds waiting for request headers
+HTTP_BODY_TIMEOUT = 60              # seconds waiting for an HTTP request body
+MAX_HTTP_CLIENTS = 8                # max concurrent outbound HTTP requests
+MAX_TUNNELS = 16                    # max concurrent CONNECT tunnels
+MAX_REQUEST_BODY_SIZE = 8 * 1024 * 1024
+MAX_RESPONSE_BODY_SIZE = 16 * 1024 * 1024
+MAX_IO_BUFFER_SIZE = 16 * 1024 * 1024
+
+_REQUEST_HOP_BY_HOP_HEADERS = frozenset((
+    'connection', 'keep-alive', 'proxy-authenticate',
+    'proxy-authorization', 'proxy-connection', 'te', 'trailer',
+    'transfer-encoding', 'upgrade', 'content-length',
+))
+_BUFFERED_RESPONSE_HEADERS = _REQUEST_HOP_BY_HOP_HEADERS | frozenset((
+    'content-encoding',
+))
+_STREAM_RESPONSE_HOP_BY_HOP_HEADERS = frozenset((
+    'connection', 'keep-alive', 'proxy-authenticate',
+    'proxy-authorization', 'proxy-connection', 'te', 'trailer',
+    'transfer-encoding', 'upgrade',
+))
+_STREAM_RESPONSE_BLOCKED_HEADERS = (
+    _STREAM_RESPONSE_HOP_BY_HOP_HEADERS | frozenset(('content-length',))
+)
 
 _http_client = None
 _http_client_loop = None
 _http_client_uses_proxy = None
+_tunnel_client = None
+_tunnel_resolver = None
+_tunnel_client_loop = None
+_tunnel_slots = None
+_tunnel_slots_loop = None
 
 # ---------- Hostname Mapping ----------
 hostname_mapping = {}
@@ -86,7 +117,11 @@ def _load_hostname_mapping():
 
 _load_hostname_mapping()
 
-__all__ = ['ProxyHandler', 'run_proxy']
+__all__ = ['ProxyHandler', 'run_proxy', 'shutdown_proxy']
+
+
+class ResponseTooLarge(Exception):
+    """Raised when an upstream response exceeds the configured safety limit."""
 
 
 # ---------- Upstream Proxy Helpers ----------
@@ -95,13 +130,84 @@ def get_proxy(url, scheme=None):
     """Return upstream proxy URL from environment, or None."""
     url_parsed = urlparse(url, scheme='http')
     proxy_key = '%s_proxy' % (scheme or url_parsed.scheme)
-    return os.environ.get(proxy_key)
+    return os.environ.get(proxy_key) or os.environ.get(proxy_key.upper())
 
 
 def parse_proxy(proxy):
     """Parse proxy URL string to (host, port) tuple."""
     proxy_parsed = urlparse(proxy, scheme='http')
     return proxy_parsed.hostname, proxy_parsed.port
+
+
+def _filter_headers(headers, blocked_headers):
+    """Copy headers while removing hop-by-hop headers and Connection tokens."""
+    header_items = list(headers.get_all())
+    connection_tokens = set()
+    for header, value in header_items:
+        if header.lower() == 'connection':
+            connection_tokens.update(
+                token.strip().lower()
+                for token in value.split(',')
+                if token.strip()
+            )
+
+    blocked = set(blocked_headers) | connection_tokens
+    filtered = tornado.httputil.HTTPHeaders()
+    for header, value in header_items:
+        if header.lower() not in blocked:
+            filtered.add(header, value)
+    return filtered
+
+
+def _close_tunnel_client():
+    """Close the shared CONNECT resolver and TCP client."""
+    global _tunnel_client, _tunnel_resolver, _tunnel_client_loop
+    if _tunnel_client is not None:
+        _tunnel_client.close()
+    if _tunnel_resolver is not None:
+        _tunnel_resolver.close()
+    _tunnel_client = None
+    _tunnel_resolver = None
+    _tunnel_client_loop = None
+
+
+def _get_tunnel_client():
+    """Return a shared TCP client with hostname mapping for the current loop."""
+    global _tunnel_client, _tunnel_resolver, _tunnel_client_loop
+    current_loop = tornado.ioloop.IOLoop.current()
+    if _tunnel_client is not None and _tunnel_client_loop is current_loop:
+        return _tunnel_client
+
+    _close_tunnel_client()
+    resolver = tornado.netutil.Resolver()
+    _tunnel_resolver = tornado.netutil.OverrideResolver(
+        resolver,
+        mapping=hostname_mapping,
+    )
+    _tunnel_client = tornado.tcpclient.TCPClient(resolver=_tunnel_resolver)
+    _tunnel_client_loop = current_loop
+    return _tunnel_client
+
+
+def _get_tunnel_slots():
+    """Return the CONNECT concurrency limiter for the current loop."""
+    global _tunnel_slots, _tunnel_slots_loop
+    current_loop = tornado.ioloop.IOLoop.current()
+    if _tunnel_slots is None or _tunnel_slots_loop is not current_loop:
+        _tunnel_slots = asyncio.Semaphore(MAX_TUNNELS)
+        _tunnel_slots_loop = current_loop
+    return _tunnel_slots
+
+
+def _close_proxy_resources():
+    """Close shared network clients during shutdown or loop replacement."""
+    global _http_client, _http_client_loop, _http_client_uses_proxy
+    if _http_client is not None:
+        _http_client.close()
+    _http_client = None
+    _http_client_loop = None
+    _http_client_uses_proxy = None
+    _close_tunnel_client()
 
 
 # ---------- HTTP Fetch ----------
@@ -134,6 +240,8 @@ def _get_http_client(use_upstream_proxy):
         _http_client = tornado.httpclient.AsyncHTTPClient(
             force_instance=True,
             max_clients=MAX_HTTP_CLIENTS,
+            max_buffer_size=MAX_IO_BUFFER_SIZE,
+            max_body_size=MAX_RESPONSE_BODY_SIZE,
             hostname_mapping=hostname_mapping,
         )
 
@@ -155,7 +263,12 @@ async def fetch_request(url, **kwargs):
     kwargs.setdefault('connect_timeout', HTTP_CONNECT_TIMEOUT)
 
     client = _get_http_client(proxy is not None)
-    return await client.fetch(url, raise_error=False, **kwargs)
+    response = await client.fetch(url, raise_error=False, **kwargs)
+    if response.body is not None and len(response.body) > MAX_RESPONSE_BODY_SIZE:
+        raise ResponseTooLarge(
+            'upstream response exceeds %d bytes' % MAX_RESPONSE_BODY_SIZE
+        )
+    return response
 
 
 # ---------- Tunnel Relay ----------
@@ -164,18 +277,35 @@ async def relay_stream(reader, writer):
     """Copy data from *reader* iostream to *writer* iostream until EOF or close."""
     try:
         while not reader.closed() and not writer.closed():
-            data = await reader.read_bytes(RELAY_BUFFER_SIZE, partial=True)
+            try:
+                data = await asyncio.wait_for(
+                    reader.read_bytes(RELAY_BUFFER_SIZE, partial=True),
+                    timeout=TUNNEL_IDLE_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.debug("Tunnel relay idle timeout")
+                return
             if not data:
                 break
             if writer.closed():
                 break
             # Await write() to apply back-pressure and avoid unbounded memory usage.
             # Tornado 6's IOStream.write() returns Future[None] that resolves on flush.
-            await writer.write(data)
+            await _write_with_timeout(writer, data)
     except tornado.iostream.StreamClosedError:
         pass
+    except asyncio.TimeoutError:
+        logger.debug("Tunnel relay write timeout")
     except Exception:
         logger.debug("relay_stream error", exc_info=True)
+
+
+async def _write_with_timeout(stream, data):
+    """Write tunnel data without allowing a blocked peer to stall forever."""
+    await asyncio.wait_for(
+        stream.write(data),
+        timeout=TUNNEL_WRITE_TIMEOUT,
+    )
 
 
 def _safe_close(stream):
@@ -228,14 +358,12 @@ class ProxyHandler(tornado.web.RequestHandler):
 
         # Clear default Tornado headers, then copy upstream headers
         self._headers = tornado.httputil.HTTPHeaders()
-        _hop_by_hop = frozenset((
-            'Content-Length', 'Transfer-Encoding', 'Content-Encoding',
-            'Connection', 'Keep-Alive', 'Proxy-Authenticate',
-            'Proxy-Authorization', 'TE', 'Trailer', 'Upgrade',
-        ))
-        for header, v in response.headers.get_all():
-            if header not in _hop_by_hop:
-                self.add_header(header, v)
+        filtered_headers = _filter_headers(
+            response.headers,
+            _BUFFERED_RESPONSE_HEADERS,
+        )
+        for header, value in filtered_headers.get_all():
+            self.add_header(header, value)
 
         if response.body:
             self.set_header('Content-Length', len(response.body))
@@ -250,24 +378,182 @@ class ProxyHandler(tornado.web.RequestHandler):
         except Exception:
             logger.debug("_try_finish error", exc_info=True)
 
+    async def _consume_response_stream(self, events):
+        """Write streamed upstream headers and body chunks to the client."""
+        header_lines = []
+        headers_sent = False
+        buffered_bytes = 0
+
+        while True:
+            event_type, payload = await events.get()
+            if event_type == 'header':
+                if isinstance(payload, bytes):
+                    payload = payload.decode('latin-1')
+                header_lines.append(payload)
+                if payload not in ('\r\n', '\n', ''):
+                    continue
+
+                if not header_lines:
+                    continue
+                status_parts = header_lines[0].strip().split(None, 2)
+                if len(status_parts) < 2 or not status_parts[1].isdigit():
+                    raise ValueError('invalid upstream response status line')
+                status_code = int(status_parts[1])
+                reason = status_parts[2] if len(status_parts) > 2 else ''
+
+                upstream_headers = tornado.httputil.HTTPHeaders()
+                for line in header_lines[1:-1]:
+                    name, separator, value = line.rstrip('\r\n').partition(':')
+                    if separator:
+                        upstream_headers.add(name.strip(), value.strip())
+                header_lines = []
+
+                if 100 <= status_code < 200:
+                    continue
+
+                content_length = upstream_headers.get('Content-Length')
+                normalized_content_length = None
+                if content_length is not None:
+                    try:
+                        length_values = [
+                            value.strip()
+                            for value in content_length.split(',')
+                        ]
+                        if not length_values or any(
+                            value != length_values[0] for value in length_values
+                        ):
+                            raise ValueError
+                        normalized_content_length = int(length_values[0])
+                        if not 0 <= normalized_content_length <= MAX_RESPONSE_BODY_SIZE:
+                            raise ResponseTooLarge(
+                                'upstream response exceeds %d bytes'
+                                % MAX_RESPONSE_BODY_SIZE
+                            )
+                    except ValueError:
+                        raise ValueError('invalid upstream Content-Length')
+
+                self.set_status(status_code, reason)
+                self._headers = tornado.httputil.HTTPHeaders()
+                filtered_headers = _filter_headers(
+                    upstream_headers,
+                    _STREAM_RESPONSE_BLOCKED_HEADERS,
+                )
+                for header, value in filtered_headers.get_all():
+                    self.add_header(header, value)
+                if normalized_content_length is not None:
+                    self.set_header('Content-Length', str(normalized_content_length))
+                headers_sent = True
+                await self.flush()
+
+            elif event_type == 'body':
+                if not headers_sent:
+                    raise ValueError('upstream body arrived before response headers')
+                self.write(payload)
+                buffered_bytes += len(payload)
+                if buffered_bytes >= RELAY_BUFFER_SIZE:
+                    await self.flush()
+                    buffered_bytes = 0
+
+            elif event_type == 'end':
+                if not headers_sent:
+                    raise ValueError('upstream response did not contain headers')
+                if buffered_bytes:
+                    await self.flush()
+                return
+
+    async def _stream_http_response(self, url, method, body, headers):
+        """Proxy an HTTP response with a bounded in-process response buffer.
+
+        Tornado's streaming callback is synchronous, so it cannot await a
+        downstream flush for every chunk. Coalesce upstream chunks before
+        enqueueing them; the total queued body is still bounded by
+        MAX_RESPONSE_BODY_SIZE.
+        """
+        events = asyncio.Queue()
+        consumer = asyncio.create_task(self._consume_response_stream(events))
+        received_bytes = 0
+        stream_error = None
+        pending_chunk = bytearray()
+
+        def enqueue(event_type, payload):
+            events.put_nowait((event_type, payload))
+
+        def header_callback(line):
+            enqueue('header', line)
+
+        def streaming_callback(chunk):
+            nonlocal received_bytes, stream_error, pending_chunk
+            received_bytes += len(chunk)
+            if received_bytes > MAX_RESPONSE_BODY_SIZE:
+                stream_error = ResponseTooLarge(
+                    'upstream response exceeds %d bytes' % MAX_RESPONSE_BODY_SIZE
+                )
+                raise stream_error
+            pending_chunk.extend(chunk)
+            while len(pending_chunk) >= RELAY_BUFFER_SIZE:
+                enqueue('body', bytes(pending_chunk[:RELAY_BUFFER_SIZE]))
+                del pending_chunk[:RELAY_BUFFER_SIZE]
+
+        fetch_error = None
+        try:
+            try:
+                await fetch_request(
+                    url,
+                    method=method,
+                    body=body,
+                    headers=headers,
+                    follow_redirects=False,
+                    allow_nonstandard_methods=True,
+                    decompress_response=False,
+                    header_callback=header_callback,
+                    streaming_callback=streaming_callback,
+                )
+            except Exception as e:
+                # Give the consumer a chance to report a deterministic response
+                # limit error before propagating an upstream connection error.
+                fetch_error = e
+
+            if stream_error is not None:
+                raise stream_error
+            if pending_chunk:
+                enqueue('body', bytes(pending_chunk))
+            if not consumer.done():
+                await events.put(('end', None))
+            try:
+                await consumer
+            except Exception as consumer_error:
+                if isinstance(consumer_error, ResponseTooLarge):
+                    raise
+                if fetch_error is not None:
+                    raise fetch_error
+                raise
+            if fetch_error is not None:
+                raise fetch_error
+        finally:
+            if not consumer.done():
+                consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+
     # ---- HTTP Proxy (GET/POST/PUT/DELETE/PATCH/HEAD) ----
     async def http_proxy(self):
         logger.debug('Handle %s request to %s', self.request.method, self.request.uri)
         body = self.request.body or None
 
         try:
-            # Remove hop-by-hop proxy header
-            self.request.headers.pop('Proxy-Connection', None)
-
-            resp = await fetch_request(
-                self.request.uri,
-                method=self.request.method,
-                body=body,
-                headers=self.request.headers,
-                follow_redirects=False,
-                allow_nonstandard_methods=True,
+            headers = _filter_headers(
+                self.request.headers,
+                _REQUEST_HOP_BY_HOP_HEADERS,
             )
-            self._copy_response(resp)
+
+            await self._stream_http_response(
+                self.request.uri,
+                self.request.method,
+                body,
+                headers,
+            )
+        except ResponseTooLarge as e:
+            self.set_status(502)
+            self.write('Bad Gateway:\n' + str(e))
         except tornado.httpclient.HTTPError as e:
             if hasattr(e, 'response') and e.response:
                 self._copy_response(e.response)
@@ -295,11 +581,28 @@ class ProxyHandler(tornado.web.RequestHandler):
         """Bi-directional relay between *client* and *upstream* streams."""
         logger.debug('CONNECT tunnel established to %s', self.request.uri)
         try:
-            await client.write(b'HTTP/1.1 200 Connection established\r\n\r\n')
-            await asyncio.gather(
-                relay_stream(client, upstream),
-                relay_stream(upstream, client),
+            await _write_with_timeout(
+                client,
+                b'HTTP/1.1 200 Connection established\r\n\r\n',
             )
+
+            tasks = {
+                asyncio.create_task(relay_stream(client, upstream)),
+                asyncio.create_task(relay_stream(upstream, client)),
+            }
+            done, pending = await asyncio.wait(
+                tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                if not task.cancelled():
+                    error = task.exception()
+                    if error:
+                        logger.debug("Tunnel relay task failed: %s", error)
         except Exception:
             logger.debug("_start_tunnel error", exc_info=True)
         finally:
@@ -309,9 +612,12 @@ class ProxyHandler(tornado.web.RequestHandler):
     async def _start_proxy_tunnel(self, proxy, client, upstream):
         """CONNECT through an upstream HTTP proxy."""
         uri_bytes = self.request.uri.encode('ascii')
-        await upstream.write(b'CONNECT %s HTTP/1.1\r\n' % uri_bytes)
-        await upstream.write(b'Host: %s\r\n' % uri_bytes)
-        await upstream.write(b'Proxy-Connection: Keep-Alive\r\n\r\n')
+        await _write_with_timeout(upstream, b'CONNECT %s HTTP/1.1\r\n' % uri_bytes)
+        await _write_with_timeout(upstream, b'Host: %s\r\n' % uri_bytes)
+        await _write_with_timeout(
+            upstream,
+            b'Proxy-Connection: Keep-Alive\r\n\r\n',
+        )
 
         try:
             data = await asyncio.wait_for(
@@ -341,40 +647,71 @@ class ProxyHandler(tornado.web.RequestHandler):
         host = None
         port = None
         upstream = None
+        slot_acquired = False
         try:
             # Parse host:port from CONNECT request URI
-            parts = self.request.uri.rsplit(':', 1)
-            if len(parts) != 2:
-                self.set_status(400)
-                self.write('Bad Request: invalid CONNECT target')
-                return
-            host = parts[0]
+            target = self.request.uri
+            if target.startswith('['):
+                closing_bracket = target.find(']')
+                if (
+                    closing_bracket < 0
+                    or target[closing_bracket + 1:closing_bracket + 2] != ':'
+                ):
+                    self.set_status(400)
+                    self.write('Bad Request: invalid CONNECT target')
+                    return
+                host = target[1:closing_bracket]
+                port_text = target[closing_bracket + 2:]
+            else:
+                host, separator, port_text = target.rpartition(':')
+                if not separator or not host:
+                    self.set_status(400)
+                    self.write('Bad Request: invalid CONNECT target')
+                    return
+
             try:
-                port = int(parts[1])
+                port = int(port_text)
             except ValueError:
                 self.set_status(400)
                 self.write('Bad Request: invalid port in CONNECT target')
                 return
 
-            client = self.request.connection.stream
+            if not 1 <= port <= 65535:
+                self.set_status(400)
+                self.write('Bad Request: invalid port in CONNECT target')
+                return
 
-            resolver = tornado.netutil.Resolver()
-            tcpclient = tornado.tcpclient.TCPClient(
-                resolver=tornado.netutil.OverrideResolver(resolver, mapping=hostname_mapping)
-            )
+            slots = _get_tunnel_slots()
+            try:
+                await asyncio.wait_for(
+                    slots.acquire(),
+                    timeout=TUNNEL_SLOT_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                self.set_status(503)
+                self.write('Service Unavailable: tunnel limit reached')
+                return
+            slot_acquired = True
+
+            client = self.request.connection.stream
+            tcpclient = _get_tunnel_client()
 
             proxy = get_proxy(self.request.uri, scheme='https')
             if proxy:
                 proxy_host, proxy_port = parse_proxy(proxy)
-                upstream = await asyncio.wait_for(
-                    tcpclient.connect(proxy_host, proxy_port),
+                upstream = await tcpclient.connect(
+                    proxy_host,
+                    proxy_port,
                     timeout=TUNNEL_CONNECT_TIMEOUT,
+                    max_buffer_size=MAX_IO_BUFFER_SIZE,
                 )
                 await self._start_proxy_tunnel(proxy, client, upstream)
             else:
-                upstream = await asyncio.wait_for(
-                    tcpclient.connect(host, port),
+                upstream = await tcpclient.connect(
+                    host,
+                    port,
                     timeout=TUNNEL_CONNECT_TIMEOUT,
+                    max_buffer_size=MAX_IO_BUFFER_SIZE,
                 )
                 await self._start_tunnel(client, upstream)
 
@@ -392,6 +729,8 @@ class ProxyHandler(tornado.web.RequestHandler):
                 self.set_status(502)
                 self.write('Bad Gateway:\n' + str(e))
         finally:
+            if slot_acquired:
+                slots.release()
             _safe_close(upstream)
             await self._try_finish()
 
@@ -410,7 +749,13 @@ def run_proxy(address="0.0.0.0", port=8888, start_ioloop=True, num_processes=1):
         (r'.*', ProxyHandler),
     ])
 
-    server = tornado.httpserver.HTTPServer(app, idle_connection_timeout=300)
+    server = tornado.httpserver.HTTPServer(
+        app,
+        idle_connection_timeout=HTTP_HEADER_TIMEOUT,
+        body_timeout=HTTP_BODY_TIMEOUT,
+        max_body_size=MAX_REQUEST_BODY_SIZE,
+        max_buffer_size=MAX_IO_BUFFER_SIZE,
+    )
     server.bind(port, address=address)
     server.start(num_processes)
 
@@ -418,7 +763,20 @@ def run_proxy(address="0.0.0.0", port=8888, start_ioloop=True, num_processes=1):
 
     if start_ioloop:
         ioloop = tornado.ioloop.IOLoop.current()
-        ioloop.start()
+        try:
+            ioloop.start()
+        finally:
+            server.stop()
+            _close_proxy_resources()
+
+    return server
+
+
+async def shutdown_proxy(server):
+    """Stop accepting connections and close proxy resources gracefully."""
+    server.stop()
+    await server.close_all_connections()
+    _close_proxy_resources()
 
 
 if __name__ == '__main__':

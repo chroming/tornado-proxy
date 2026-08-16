@@ -30,3 +30,7 @@ python3 proxy.py
 "nevelssl1.org": "192.168.1.1"
 }
 ```
+
+## 稳定性参数
+
+代理默认限制为 8 个并发 HTTP 请求、16 个 CONNECT 隧道、8 MiB 请求体和 16 MiB 响应体，适合在移动设备上运行。需要调整时，修改 `tornado_proxy/proxy.py` 顶部的配置常量。
