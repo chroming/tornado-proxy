@@ -721,7 +721,15 @@ class ProxyHandler(tornado.web.RequestHandler):
                 self.set_status(504)
                 self.write('Gateway Timeout')
         except tornado.iostream.StreamClosedError:
-            logger.debug("Stream closed during CONNECT to %s:%s", host, port)
+            logger.warning("Upstream CONNECT stream closed for %s:%s", host, port)
+            connection = self.request.connection
+            if (
+                not self._finished
+                and connection is not None
+                and not connection.stream.closed()
+            ):
+                self.set_status(502)
+                self.write('Bad Gateway: upstream connection closed')
         except Exception as e:
             logger.warning("CONNECT proxy error to %s:%s: %s", host, port, e)
             logger.debug("CONNECT traceback", exc_info=True)
