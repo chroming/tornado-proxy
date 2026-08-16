@@ -3,5 +3,6 @@
 /dist/
 /doc/_build/
 *.pyc
+.DS_Store
 .idea
 tornado_proxy.egg-info/

@@ -18,6 +18,8 @@ fork自https://github.com/boytm/tornado-proxy , 做了一些优化。
 
 python3 proxy.py
 
+默认监听 `0.0.0.0:8888`，也可以通过 `python3 proxy.py [address] [port]` 覆盖。
+
 ## 配置hosts映射
 
 对于某些需要手动配置hosts映射的机器，可以在运行目录下添加`hosts.json`，文件结构如下：
