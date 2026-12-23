@@ -1,5 +1,8 @@
 import asyncio
+import runpy
+import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -7,6 +10,22 @@ from tornado_proxy import proxy
 
 
 class StartupTests(unittest.TestCase):
+    def test_script_starts_inside_running_loop(self):
+        class StopProbe(Exception):
+            pass
+
+        def check_loop(server, *args, **kwargs):
+            self.assertTrue(asyncio.get_running_loop().is_running())
+            raise StopProbe
+
+        script = proxy.__file__
+        with patch.object(sys, "argv", [script, "127.0.0.1", "0"]), \
+                patch.object(proxy.tornado.httpserver.HTTPServer, "bind", check_loop), \
+                ThreadPoolExecutor(max_workers=1) as worker:
+            for _ in range(2):
+                with self.assertRaises(StopProbe):
+                    worker.submit(runpy.run_path, script, run_name="__main__").result()
+
     def test_without_current_loop(self):
         asyncio.set_event_loop(None)
         server = proxy.run_proxy("127.0.0.1", 0, start_ioloop=False)

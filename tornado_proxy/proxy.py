@@ -800,6 +800,16 @@ async def shutdown_proxy(server):
     _close_proxy_resources()
 
 
+async def _serve(address, port):
+    # Pyto runs scripts on worker threads. Bind only once asyncio is running.
+    server = run_proxy(address, port, start_ioloop=False)
+    try:
+        await asyncio.Event().wait()
+    finally:
+        server.stop()
+        _close_proxy_resources()
+
+
 if __name__ == '__main__':
     address = "0.0.0.0"
     port = 8888
@@ -814,4 +824,4 @@ if __name__ == '__main__':
         sys.exit(1)
 
     print("Starting HTTP proxy on %s:%d" % (address, port))
-    run_proxy(address, port)
+    asyncio.run(_serve(address, port))
