@@ -12,13 +12,16 @@ fork自https://github.com/boytm/tornado-proxy , 做了一些优化。
 
 ## 运行
 
-运行环境Python3+tornado>=6.0
+推荐 Python 3.9+ 和 Tornado 6.5 或更新的 6.x 版本。Pyto 已内置 Tornado 时，直接打开 `tornado_proxy/proxy.py` 运行即可。
 
-`pip install tornado>=6.0`
+其他环境在项目根目录执行
 
-python3 proxy.py
+```sh
+python3 -m pip install -r requirements.txt
+python3 tornado_proxy/proxy.py
+```
 
-默认监听 `0.0.0.0:8888`，也可以通过 `python3 proxy.py [address] [port]` 覆盖。
+默认监听 `0.0.0.0:8888`，也可以通过 `python3 tornado_proxy/proxy.py [address] [port]` 覆盖。
 
 ## 配置hosts映射
 
@@ -34,3 +37,5 @@ python3 proxy.py
 ## 稳定性参数
 
 代理默认限制为 8 个并发 HTTP 请求、16 个 CONNECT 隧道、8 MiB 请求体和 16 MiB 响应体，适合在移动设备上运行。需要调整时，修改 `tornado_proxy/proxy.py` 顶部的配置常量。
+
+CONNECT 隧道连续 5 分钟双向都没有数据时关闭。单向下载或上传期间保持连接，单次写入超时为 30 秒。

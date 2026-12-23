@@ -31,6 +31,6 @@ setup(
     cmdclass={
         'test': TestCommand
     },
-    install_requires=['tornado'],
+    install_requires=['tornado>=6.5,<7'],
     packages=['tornado_proxy'],
 )

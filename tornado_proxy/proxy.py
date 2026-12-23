@@ -57,7 +57,7 @@ HTTP_REQUEST_TIMEOUT = 60            # seconds for outbound HTTP requests
 HTTP_CONNECT_TIMEOUT = 30           # seconds for outbound TCP connect
 TUNNEL_CONNECT_TIMEOUT = 30         # seconds for CONNECT tunnel TCP connect
 TUNNEL_HANDSHAKE_TIMEOUT = 15       # seconds for upstream proxy CONNECT handshake
-TUNNEL_IDLE_TIMEOUT = 300           # seconds without traffic in one direction
+TUNNEL_IDLE_TIMEOUT = 300           # seconds without traffic in either direction
 TUNNEL_WRITE_TIMEOUT = 30           # seconds waiting for a tunnel write
 TUNNEL_SLOT_TIMEOUT = 1             # seconds waiting for an available tunnel slot
 HTTP_HEADER_TIMEOUT = 30            # seconds waiting for request headers
@@ -273,18 +273,11 @@ async def fetch_request(url, **kwargs):
 
 # ---------- Tunnel Relay ----------
 
-async def relay_stream(reader, writer):
+async def relay_stream(reader, writer, on_activity):
     """Copy data from *reader* iostream to *writer* iostream until EOF or close."""
     try:
         while not reader.closed() and not writer.closed():
-            try:
-                data = await asyncio.wait_for(
-                    reader.read_bytes(RELAY_BUFFER_SIZE, partial=True),
-                    timeout=TUNNEL_IDLE_TIMEOUT,
-                )
-            except asyncio.TimeoutError:
-                logger.debug("Tunnel relay idle timeout")
-                return
+            data = await reader.read_bytes(RELAY_BUFFER_SIZE, partial=True)
             if not data:
                 break
             if writer.closed():
@@ -292,6 +285,7 @@ async def relay_stream(reader, writer):
             # Await write() to apply back-pressure and avoid unbounded memory usage.
             # Tornado 6's IOStream.write() returns Future[None] that resolves on flush.
             await _write_with_timeout(writer, data)
+            on_activity()
     except tornado.iostream.StreamClosedError:
         pass
     except asyncio.TimeoutError:
@@ -586,23 +580,32 @@ class ProxyHandler(tornado.web.RequestHandler):
                 b'HTTP/1.1 200 Connection established\r\n\r\n',
             )
 
+            loop = asyncio.get_running_loop()
+            last_activity = loop.time()
+
+            def mark_activity():
+                nonlocal last_activity
+                last_activity = loop.time()
+
             tasks = {
-                asyncio.create_task(relay_stream(client, upstream)),
-                asyncio.create_task(relay_stream(upstream, client)),
+                asyncio.create_task(relay_stream(client, upstream, mark_activity)),
+                asyncio.create_task(relay_stream(upstream, client, mark_activity)),
             }
-            done, pending = await asyncio.wait(
-                tasks,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                if not task.cancelled():
-                    error = task.exception()
-                    if error:
-                        logger.debug("Tunnel relay task failed: %s", error)
+            try:
+                while True:
+                    remaining = TUNNEL_IDLE_TIMEOUT - (loop.time() - last_activity)
+                    if remaining <= 0:
+                        logger.debug("Tunnel idle timeout")
+                        break
+                    done, _ = await asyncio.wait(
+                        tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if done:
+                        break
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         except Exception:
             logger.debug("_start_tunnel error", exc_info=True)
         finally:
@@ -753,6 +756,16 @@ def run_proxy(address="0.0.0.0", port=8888, start_ioloop=True, num_processes=1):
     immediately.  *num_processes* controls how many worker processes to fork
     (set to 0 to auto-detect based on CPU count).
     """
+    # Python 3.14 and worker threads do not implicitly create an event loop.
+    # Avoid creating one before forking in multi-process mode.
+    if num_processes == 1:
+        try:
+            loop = asyncio.get_event_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None or loop.is_closed():
+            asyncio.set_event_loop(asyncio.new_event_loop())
+
     app = tornado.web.Application([
         (r'.*', ProxyHandler),
     ])
